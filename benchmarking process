@@ -1,0 +1,183 @@
+##################### Changed comparison code ######################
+import string
+import pandas as pd
+import unicodedata
+import re
+import numpy as np
+import faiss
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.preprocessing import normalize
+import Levenshtein
+from nltk.metrics import jaccard_distance
+
+# ====== TEXT CLEANING ======
+def remove_accents(input_str):
+    nfkd_form = unicodedata.normalize('NFD', input_str)
+    return ''.join([c for c in nfkd_form if not unicodedata.combining(c)])
+
+def cleantext(text):
+    if pd.isnull(text): return ""
+    text = str(text).lower()
+    text = text.translate(str.maketrans('', '', string.punctuation))
+    text = ' '.join(text.split())
+    text = remove_accents(text)
+    text = re.sub(r'(.)\1+', r'\1', text)
+    vowels = "aeiouy"
+    return ''.join(char for char in text if char not in vowels)
+
+def cleannum(num):
+    if pd.isnull(num): return ""
+    return re.sub(r'[\s\-\.]', '', str(num))
+
+# ====== COMPARISON FUNCTIONS ======
+def compnumcin(r1, r2):
+    score = 0
+    if r1["CIN_BENEF"] and r2["CIN_BENEF"]:
+        if r1["CIN_BENEF"] == r2["CIN_BENEF"]:
+            score += 4
+        elif Levenshtein.distance(r1["CIN_BENEF"], r2["CIN_BENEF"]) <= 2:
+            score += 2
+        else:
+            score -= 3
+    if r1["TEL_BENEF"] and r2["TEL_BENEF"]:
+        if r1["TEL_BENEF"] == r2["TEL_BENEF"]:
+            score += 3
+        elif Levenshtein.distance(r1["TEL_BENEF"], r2["TEL_BENEF"]) <= 2:
+            score += 2
+        else:
+            score -= 3
+    if score == 7:
+        score = 10
+    return score
+
+def compfnamelname(r1, r2):
+    score = 0
+    for k in ["PREN_BENEF", "NOM_PREN_BENEF"]:
+        if r1[k] and r2[k]:
+            if r1[k] == r2[k]:
+                score += 2
+            elif Levenshtein.distance(r1[k], r2[k]) <= 2:
+                score += 1
+            else:
+                score -= 2
+    return 5 if score == 4 else score
+
+def compmomdad(r1, r2):
+    score = 0
+    for k in ["PREN_PERE_BENEF", "PREN_MERE_BENEF"]:
+        if r1[k] and r2[k]:
+            if r1[k] == r2[k]:
+                score += 2
+            elif Levenshtein.distance(r1[k], r2[k]) <= 2:
+                score += 1
+            else:
+                score -= 2
+    return score
+
+def compaddress(r1, r2):
+    if not r1["ADR_BENEF"] or not r2["ADR_BENEF"]:
+        dist = 1.0
+    else:
+        set1, set2 = set(r1["ADR_BENEF"].split()), set(r2["ADR_BENEF"].split())
+        dist = jaccard_distance(set1, set2)
+    score = 2 if dist <= 0.3 else 1 if dist < 0.5 else -1
+    if r1["SEXE_BENEF"] == r2["SEXE_BENEF"] and r1["DATE_NAI_BENEF"] == r2["DATE_NAI_BENEF"]:
+        score += 1
+    return score
+
+# ====== MAIN DUPLICATE DETECTION FUNCTION ======
+def run_duplicate_detection(df):
+    cols = ["COD_BENEF", "NOM_PREN_BENEF", "DATE_NAI_BENEF", "SEXE_BENEF",
+            "ADR_BENEF", "CIN_BENEF", "TEL_BENEF",
+            "PREN_PERE_BENEF", "PREN_MERE_BENEF", "PREN_BENEF"]
+    df = df[cols]
+
+    for col in cols:
+        if col in ["CIN_BENEF", "TEL_BENEF", "DATE_NAI_BENEF"]:
+            df[col] = df[col].apply(cleannum)
+        elif col != "COD_BENEF":
+            df[col] = df[col].apply(cleantext)
+
+    df["COMPOSITE"] = (
+        df["NOM_PREN_BENEF"].fillna("") + " " +
+        df["PREN_BENEF"].fillna("") + " " +
+        df["PREN_PERE_BENEF"].fillna("") + " " +
+        df["PREN_MERE_BENEF"].fillna("") + " " +
+        df["ADR_BENEF"].fillna("")
+    )
+
+    row_dicts = df.to_dict(orient="records")
+
+    # ====== FAISS VECTOR INDEXING ======
+    vectorizer = TfidfVectorizer(analyzer='char_wb', ngram_range=(2, 5), max_features=3000)
+    X = vectorizer.fit_transform(df["COMPOSITE"]).astype(np.float32)
+    X_normalized = normalize(X, norm='l2', axis=1)
+    X_dense = X_normalized.toarray()
+
+    index = faiss.IndexFlatIP(X_dense.shape[1])
+    index.add(X_dense)
+    similarities, indices = index.search(X_dense, 15)
+
+    # ====== MATCHING ======
+    SIMILARITY_THRESHOLD = 0.7
+    all_results = []
+
+    for i, (neighbors, sims) in enumerate(zip(indices, similarities)):
+        matches = []
+        cod_i = row_dicts[i]["COD_BENEF"]
+        for j, sim in zip(neighbors, sims):
+            if j <= i or sim < SIMILARITY_THRESHOLD:
+                continue
+            row_i, row_j = row_dicts[i], row_dicts[j]
+            score = compfnamelname(row_i, row_j) + compnumcin(row_i, row_j)
+            if score <= 0:
+                continue
+            score += compmomdad(row_i, row_j) + compaddress(row_i, row_j)
+            if score >= 7:
+                matches.append({
+                    "COD_BENEF": cod_i,
+                    "MATCHED_COD_BENEF": row_j["COD_BENEF"],
+                    "SCORE": score
+                })
+        all_results.extend(matches)
+
+    # ====== EXPORT RESULTS ======
+    results_df = pd.DataFrame(all_results)
+    results_df.to_excel("/content/matching_results.xlsx", index=False)
+
+    print("Duplicate detection complete. Matches saved to 'matching_results.xlsx'.")
+    return results_df
+
+    
+############################ Benchmarking code #############################################
+import pandas as pd
+import time
+import tracemalloc
+
+# Test using the same file with different row counts
+row_counts = [1000, 10000, 50000]  # You can add more sizes here
+results = []
+
+for n in row_counts:
+    print(f"\nProcessing {n} rows...")
+
+    df = pd.read_excel("/content/master.xlsx", nrows=n)  # Only reads first `n` rows
+
+    start = time.time()
+    tracemalloc.start()
+
+    run_duplicate_detection(df)  # Your function that takes in a DataFrame
+
+    current, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    end = time.time()
+
+    results.append({
+        'Rows': n,
+        'Time (sec)': round(end - start, 2),
+        'Peak Memory (MB)': round(peak / 10**6, 2)
+    })
+
+# Show as DataFrame
+benchmark_df = pd.DataFrame(results)
+benchmark_df
